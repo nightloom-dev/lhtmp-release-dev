@@ -1,6 +1,7 @@
 name: ci
 on:
   push:
+    branches: ["**"]  # not tags: their commit has been checked
   pull_request:
 jobs:
   test:
