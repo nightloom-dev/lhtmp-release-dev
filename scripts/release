@@ -7,9 +7,10 @@
 
 The public repository is the showcase: 10-20 commits for the whole project, each a finished slice that works, and no PRs.
 A commit there has the files of main without the private ones (lhlib.PRIVATE, [process] private) and with those of
-.longhaul/public/ on top (its CI). It goes to the branch `next` first; CI is green there — it becomes main. --tag also
+.longhaul/public/ on top (its CI). It goes to the branch `next` first; CI is green there — it becomes main (the very first one
+goes straight to main). --tag also
 makes a GitHub release. What is published is kept in refs/longhaul/* of this repository.
-Safe to repeat: the same content gives the same commit, a run cut short goes on from its CI or, already published, from --tag.
+Safe to repeat: a run cut short starts again or, already published, goes on from --tag.
 
 Refuses if there is nothing new, if CI of main is not green, if a file speaks of the agents' kitchen (task ids, rules,
 ADRs), if README.md is still the stub, if the text is not in English, if the public main has a change this one does not
@@ -25,7 +26,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lhlib import (CYRILLIC, RELEASED, ROOT, ci_state, cloud_run, common_dir, gate, git, github_author, leak,  # noqa: E402
+from lhlib import (CYRILLIC, RELEASED, ROOT, ci_state, cloud_run, common_dir, gate, git, github_author, leaking,  # noqa: E402
                    leaks, load_profile, message_problem, notify_lead, project_conf, public_tree, run, unreleased,
                    verify_mode)
 
@@ -47,13 +48,12 @@ def push(where, *refs):
         die(f"git push: {out.strip()[-300:]}")
 
 
-def commit(title, notes, tree, top, dev):
-    """`tree` on top of `top`. The dates are those of `dev`: the same release has the same SHA."""
-    date, who = git("show", "-s", "--format=%cI", dev), github_author()
+def commit(title, notes, tree, top):
+    """`tree` on top of `top`, by the GitHub user: the name and the email of this machine stay here."""
+    who = github_author() or die("gh api user не ответил — автора коммита взять неоткуда: `gh auth status` и повтори")
     names = {f"GIT_{x}_{k.upper()}": v for x in ("AUTHOR", "COMMITTER") for k, v in who.items()}
     r = subprocess.run(["git", "commit-tree", tree, *(["-p", top] if top else []), "-F", "-"], cwd=ROOT, text=True,
-                       input=f"{title}\n\n{notes}\n", capture_output=True,
-                       env=dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date, **names))
+                       input=f"{title}\n\n{notes}\n", capture_output=True, env=dict(os.environ, **names))
     return r.stdout.strip() or die(f"git commit-tree: {r.stderr.strip()[-300:]}")
 
 
@@ -71,6 +71,8 @@ def public_main(repo, url):
 
 def lost(top, new):
     """Files changed in the public main past this script that the release would overwrite."""
+    if top == git("rev-parse", "-q", "--verify", "refs/longhaul/next"):  # ours: cut short before its mark
+        return []
     was = git("rev-parse", "-q", "--verify", "refs/longhaul/public")
     if not was:
         return ["(там уже есть коммиты, а релизов отсюда не было)"]
@@ -80,21 +82,20 @@ def lost(top, new):
 
 def publish(url, sha, top, has_ci):
     """`sha` becomes the public main. Returns what is wrong with it, "" if nothing."""
-    if not has_ci:
+    push("origin", "--force", f"{sha}:refs/longhaul/next")
+    if not has_ci or not top:  # the first pushed branch becomes the default one: straight to main
         push(url, f"{sha}:refs/heads/main")
-        return ""
-    if not top:  # the first pushed branch becomes the default one: straight to main
-        push(url, f"{sha}:refs/heads/main")
-        state, detail = ci_state(sha, wait=3600)
+        state, detail = ci_state(sha, wait=3600) if has_ci else ("pass", "")
         return "" if state == "pass" else f"; ⚠ CI там: {state} {detail} — почини следующим релизом"
     push(url, "--force", f"{sha}:refs/heads/{NEXT}")
     state, detail = ci_state(sha, wait=3600)
-    if state == "pass":
-        push(url, f"{sha}:refs/heads/main")
+    rc, out = run(["git", "push", "-q", url, f"{sha}:refs/heads/main"], timeout=180) if state == "pass" else (0, "")
     run(["git", "push", "-q", url, "--delete", NEXT], timeout=60)
+    if rc != 0:
+        die(f"git push: {out.strip()[-300:]} — повтори ту же команду")
     if state != "pass":
         die(f"CI публичной копии: {state} {detail} — main там не тронут" + (
-            "; без внутренних файлов код не собирается или не проходит тесты: почини и повтори" if state == "fail" else
+            "; код не живёт без внутренних файлов или его CI (.longhaul/public/) отстал от нашего: почини и повтори" if state == "fail" else
             "; повтори ту же команду"))
     return ""
 
@@ -110,14 +111,15 @@ def main(argv):
         return 0
     repo, origin = project_conf()[1]["public"], git("remote", "get-url", "origin")
     url = re.sub(r"[^/:]+/[^/:]+/?$", f"{repo}.git", origin)
-    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or url == origin:
+    here = re.search(r"[^/:]+/[^/:]+?(?=(?:\.git)?/?$)", origin)
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not here or here[0].lower() == repo.lower():
         die('публичный репозиторий не задан: `public = "owner/repo"` в [process] .longhaul/verify.toml, не этот же')
     title, tag = option(argv, "--title").strip(), option(argv, "--tag")
     notes = "" if sys.stdin.isatty() else sys.stdin.read().strip()
     why = message_problem(title) or (not notes and "нет текста: что нового и зачем — в stdin") or (
         len(notes) > NOTES_MAX and f"текст {len(notes)} символов > {NOTES_MAX}: подробности — в доки") or (
         CYRILLIC.search(notes) and "в тексте кириллица — пиши по-английски") or (
-        leak(f"{title}\n{notes}") and "в тексте следы внутренней кухни (id задачи, ADR, наши файлы) — читатель их не видит") or (
+        any(map(leaking(), [title, *notes.splitlines()])) and "в тексте следы внутренней кухни (id задачи, ADR, наши файлы) — читатель их не видит") or (
         "--tag" in argv and not re.fullmatch(r"v\d+\.\d+\.\d+", tag) and "--tag — вида v0.3.0")
     if why:
         die(why)
@@ -132,6 +134,8 @@ def main(argv):
     if rc != 0:
         die(f"git fetch: {out.strip()[-200:]} — повтори ту же команду")
     dev, n = git("rev-parse", "origin/main"), unreleased()
+    if run(["git", "diff", "--quiet", dev, "--", "scripts", ".longhaul/verify.toml"])[0] != 0:  # what is private is there
+        die("этот клон отличается от main в scripts/ или .longhaul/verify.toml: `git checkout main && git pull` и повтори")
     new = public_tree(dev)
     readme = git("show", f"{new}:README.md")
     if not readme or STUB in readme:
@@ -159,10 +163,16 @@ def main(argv):
         return 0
 
     top = public_main(repo, url)
+    taken = "".join(re.findall(r"([0-9a-f]{40})\trefs/tags/", run(["git", "ls-remote", url, f"refs/tags/{tag}"], timeout=60)[1])) if tag else ""
+    if taken and taken != top:
+        die(f"тег {tag} в {repo} уже есть, на другом коммите: возьми следующий")
     if top and git("rev-parse", f"{top}^{{tree}}") == new:
         if git("log", "-1", "--format=%s", top) != title:
             die(f"для {repo} нет ничего нового: с прошлого релиза менялись только внутренние файлы или ничего")
-        return finish(f"✓ {repo}: {title} — уже там", repo, dev, top, title, notes, tag)  # cut short before its tag
+        run(["git", "push", "-q", url, "--delete", NEXT], timeout=60)
+        return finish(f"✓ {repo}: {title} — уже там", repo, dev, top, title, notes, "" if taken else tag)  # cut short before its tag
+    if taken:
+        die(f"тег {tag} уже стоит на прошлом релизе: возьми следующий")
     gone = lost(top, new) if top and "--carried" not in argv else []
     if gone:
         die(f"в {repo} есть правки мимо scripts/release, релиз их затрёт: {', '.join(gone[:10])}. Перенеси их сюда и повтори; "
@@ -173,7 +183,7 @@ def main(argv):
             die(f"CI не стартует (verify = local), а полного зелёного verify на main @ {dev[:10]} нет: прогони и повтори")
     elif state != "pass":
         die(f"CI на main: {state} {detail}" + ("; почини и повтори" if state == "fail" else "; повтори ту же команду"))
-    sha = commit(title, notes, new, top, dev)
+    sha = commit(title, notes, new, top)
     os.environ["GH_REPO"] = repo  # from here on gh speaks of the public repository
     warn = publish(url, sha, top, bool(git("ls-tree", "--full-tree", new, ".github/workflows/")))
     return finish(f"✓ {repo}: {title} ({sha[:10]}){warn}", repo, dev, sha, title, notes, tag)
