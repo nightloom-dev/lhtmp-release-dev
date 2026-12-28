@@ -57,8 +57,8 @@ def base_ref():
 def changed_files(base):
     if not base:
         return []
-    files = set(git("diff", "--name-only", base).splitlines())
-    files |= set(git("ls-files", "--others", "--exclude-standard").splitlines())
+    files = set(git("diff", "-z", "--name-only", base).split("\0"))  # -z: a name that is not ASCII comes as it is
+    files |= set(git("ls-files", "-z", "--others", "--exclude-standard").split("\0"))
     return sorted(f for f in files if f)
 
 
@@ -200,7 +200,7 @@ def check_public(ctx):
         return None
     bad, _ = leaks(only=set(ctx["changed"]) or None)
     return bad[:20] + ["эти файлы уйдут в публичный репозиторий, а там нет ни задач, ни ADR, ни наших правил: напиши причину словами "
-                       "(это не следы — регэксп в `public_ok`, [process] .longhaul/verify.toml)"] if bad else []
+                       "(не следы — лид добавит регэксп в `public_ok`, [process] .longhaul/verify.toml: воркеру — задача `decision`)"] if bad else []
 
 
 def manifest_deps():

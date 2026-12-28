@@ -338,16 +338,16 @@ def project_conf():
 # ---------- the public repository ----------
 
 # What stays in the working repository when scripts/release publishes ([process] public); more — [process] private.
-PRIVATE = [".longhaul/", ".claude/", ".codex/", ".opencode/", ".agents/", ".beads/", ".github/", ".mcp.json", "OWNERS",
-           "docs/spec/", "docs/state/", "docs/architecture/", "docs/modules/",
+PRIVATE = [".longhaul/", ".claude/", ".codex/", ".opencode/", ".agents/", ".beads/", ".github/", ".mcp.json",
+           ".gitleaksignore", "OWNERS", "docs/spec/", "docs/state/", "docs/architecture/", "docs/modules/", "docs/archive/",
            *(f"scripts/{x}" for x in ("bd", "cloud", "dispatch", "hydrate", "land", "lhlib.py", "release", "verify"))]
 PUBLIC = ".longhaul/public/"  # files of the public repository only (its CI), on top of the rest
 LEAK = (r"(?i:longhaul|\bAGENTS\.md|\bCLAUDE\.md|co-authored-by: *claude|generated (?:with|by) \[?claude)"
-        r"|scripts/(?:bd|dispatch|hydrate|land|release|verify)\b|docs/(?:spec|state|architecture|modules)/"
-        r"|\bADR-\d{3}|\bINV-\d|\bSPEC §|\b(?:ACCEPTANCE|ASSUMPTIONS|INVARIANTS|MILESTONES|SPEC)\.md\b|\bdeps\.allow\b")
-
-
-RELEASED = "+refs/longhaul/*:refs/longhaul/*"  # released: the last published commit of main; public: what it became there
+        r"|scripts/(?:bd|dispatch|hydrate|land|release|verify)(?![\w-]|\.\w)|docs/(?:spec|state|architecture|modules)/"
+        r"|\bADR-\d{3,4}\b|\bINV-\d{1,2}\b|\bSPEC §|\b(?:ACCEPTANCE|ASSUMPTIONS|INVARIANTS|MILESTONES|SPEC)\.md\b"
+        r"|\bdeps\.allow\b")
+# released: the last published commit of main; public: what it became there; next: what is about to become public
+RELEASED = "+refs/longhaul/*:refs/longhaul/*"
 
 
 def unreleased():
@@ -356,21 +356,21 @@ def unreleased():
     return int(git("rev-list", "--count", "--first-parent", f"{done}..origin/main" if done else "origin/main") or 0)
 
 
-def public_path(path):
+def public_path(path, private):
     """The name of a file in the public repository; "" — it stays here."""
     if path.startswith(PUBLIC):
         return path[len(PUBLIC):]
-    ours = under(path, PRIVATE + project_conf()[1]["private"]) or Path(path).name in ("AGENTS.md", "CLAUDE.md")
-    return "" if ours else path
+    return "" if under(path, private) or Path(path).name in ("AGENTS.md", "CLAUDE.md") else path
 
 
 def public_tree(commit):
     """The git tree of `commit` as the public repository gets it."""
-    own, over = {}, {}
+    own, over, private = {}, {}, PRIVATE + project_conf()[1]["private"]
     for line in filter(None, git("ls-tree", "-rz", "--full-tree", commit).split("\0")):
         what, path = line.split("\t", 1)
-        if public_path(path):
-            (over if path.startswith(PUBLIC) else own)[public_path(path)] = what
+        name = public_path(path, private)
+        if name:
+            (over if path.startswith(PUBLIC) else own)[name] = what
     with tempfile.TemporaryDirectory() as d:
         env = dict(os.environ, GIT_INDEX_FILE=f"{d}/index")
         subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=ROOT, env=env, check=True, text=True,
@@ -378,31 +378,43 @@ def public_tree(commit):
         return subprocess.run(["git", "write-tree"], cwd=ROOT, env=env, check=True, text=True, capture_output=True).stdout.strip()
 
 
-def leak(text):
-    """`text` speaks of the agents' kitchen: its files, rules, documents, task ids — a reader outside has none of them."""
+def leaking():
+    """A check of one line: it speaks of the agents' kitchen — its files, rules, documents, task ids; a reader outside has
+    none of them. An id is what is landed in main, the task of this branch, or looks like one: demo-k3f, not demo-app."""
+    log = git("log", "--format=%s%x01%b%x02", "origin/main" if git("rev-parse", "-q", "--verify", "origin/main") else "HEAD")
+    known = {task_in(*(x.strip().split("\1") + [""])[:2]) for x in log.split("\2")} | {(worker_branch(current_branch()) or ("", ""))[1]}
     db = re.escape(project_db())
-    ids = rf"|\b{db}-(?:[a-z0-9]{{3,}}(?:\.\d+)+|(?=[a-z]*\d)[a-z0-9]{{3,4}})\b" if db else ""  # not demo-app
-    return bool(re.search(LEAK + ids, text)) and not any(re.search(x, text) for x in project_conf()[1]["public_ok"])
+    ids = [re.escape(x) for x in sorted(filter(None, known))]
+    if db:
+        ids.append(rf"{db}-(?:[a-z0-9]{{3,}}(?:\.\d+)+|(?=[a-z]*\d)(?!v\d)[a-z0-9]{{3,4}})")
+    bad = re.compile("|".join([LEAK, *(rf"(?<![\w-]){x}(?![\w-])" for x in ids)]))
+    fine = [re.compile(x) for x in project_conf()[1]["public_ok"]]
+    return lambda text: bool(bad.search(text)) and not any(x.search(text) for x in fine)
 
 
 def leaks(tree="", only=None):
     """(lines of the public files with a leak: ["src/a.ts:12: text"], public files with Cyrillic). `tree` — a git tree with
     public names, else the working tree; only — these files."""
-    bad, names, cyr = [], set(), set()
-    where = [tree] if tree else ["--untracked"]
-    for line in git("grep", "-nIz", "-e", "", *where).split("\n"):
-        path, n, text = (line.split("\0", 2) + ["", ""])[:3]
-        path = path.removeprefix(f"{tree}:") if tree else path
-        name = path if tree else public_path(path)
-        if not name or (only is not None and path not in only) or (not tree and path == name and (ROOT / PUBLIC / path).is_file()):
-            continue
-        if name not in names and leak(name):
-            bad.append(f"{path}: имя файла")
-        names.add(name)
-        if leak(text):
-            bad.append(f"{path}:{n}: {text.strip()[:120]}")
-        if CYRILLIC.search(text):
-            cyr.add(path)
+    leak, private, names = leaking(), PRIVATE + project_conf()[1]["private"], {}
+    listed = git("ls-tree", "-rz", "--name-only", "--full-tree", tree) if tree else git("ls-files", "-zco", "--exclude-standard")
+    for path in filter(None, listed.split("\0")):
+        name = path if tree else public_path(path, private)
+        if name and (only is None or path in only) and (tree or path != name or not (ROOT / PUBLIC / path).is_file()):
+            names[path] = name  # not a file that .longhaul/public/ has its own version of
+    bad, cyr = [f"{path}: имя файла" for path, name in names.items() if leak(name)], set()
+    where = [tree] if tree else ["--untracked", *(["--", *(f":(literal){p}" for p in names)] if only is not None else [])]
+    if not names:
+        return bad, []
+    with subprocess.Popen(["git", "grep", "-nIz", "-e", "", *where], cwd=ROOT, stdout=subprocess.PIPE, text=True, errors="replace") as p:
+        for line in p.stdout:  # as it comes: all the text of a project does not fit the memory of a small server
+            path, n, text = (line.rstrip("\n").split("\0", 2) + ["", ""])[:3]
+            path = path.removeprefix(f"{tree}:") if tree else path
+            if path not in names:
+                continue
+            if leak(text):
+                bad.append(f"{path}:{n}: {text.strip()[:120]}")
+            if CYRILLIC.search(text):
+                cyr.add(path)
     return bad, sorted(cyr)
 
 
